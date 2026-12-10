@@ -1222,6 +1222,7 @@ export default function App() {
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [playerName, setPlayerName] = useState('Vishu');
   const [cloudSynced, setCloudSynced] = useState(false);
+  const [roomLaunch, setRoomLaunch] = useState(null);
   const [roomPlayers, setRoomPlayers] = useState([
     { id: 'p1', name: 'Vishu (Host)', avatar: '🎬', seat: SEAT_LABELS[0], score: 0 },
     { id: 'p2', name: 'Karthik', avatar: '👑', seat: SEAT_LABELS[1], score: 0 }
@@ -1288,6 +1289,7 @@ export default function App() {
   const [dreamResultsReady, setDreamResultsReady] = useState(false);
 
   const timerRef = useRef(null);
+  const handledLaunchIdRef = useRef(null);
 
   const notify = useCallback((msg, type = 'info') => {
     setToast({ msg, type });
@@ -1360,6 +1362,10 @@ export default function App() {
 
         if (data.status && data.status !== 'lobby') {
           setScreen(data.status);
+        }
+
+        if (data.hostId !== user.uid && data.launchId && data.selectedWing) {
+          setRoomLaunch({ id: data.launchId, wingId: data.selectedWing });
         }
 
         // Sync Live Mega Auction State across all connected phones
@@ -1477,10 +1483,12 @@ export default function App() {
         const roomDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'tfi_rooms', clean);
         const snap = await getDoc(roomDocRef);
         if (snap.exists()) {
-          const existing = snap.data().players || [];
+          const roomData = snap.data();
+          const existing = roomData.players || [];
           const filtered = existing.filter((p) => p.id !== guestEntry.id);
           const nextPlayers = [...filtered, { ...guestEntry, seat: SEAT_LABELS[filtered.length % SEAT_LABELS.length] }].slice(0, 8);
           await updateDoc(roomDocRef, { players: nextPlayers, updatedAt: serverTimestamp() });
+          if (roomData.hostId) setHostUid(roomData.hostId);
           setRoomCode(clean);
           setRoomPlayers(nextPlayers);
           setCloudSynced(true);
@@ -1777,7 +1785,40 @@ export default function App() {
    * 7. WING GAMEPLAY LAUNCHER & HANDLERS
    * ============================================================================
    */
-  const enterWing = (wingId) => {
+  const enterWing = async (wingId) => {
+    if (roomCode && cloudAvailable && db && user && hostUid && user.uid !== hostUid) {
+      notify('Only the host can choose the next wing.', 'error');
+      return;
+    }
+
+    const launchId = `${Date.now()}-${user?.uid || 'local'}`;
+    if (cloudSynced && db && user && roomCode) {
+      const status =
+        wingId === 'auction'
+          ? 'auction_setup'
+          : wingId === 'taste_sync'
+            ? 'taste_sync'
+            : wingId === 'dream_combo'
+              ? 'dream_combo'
+              : 'play';
+      const roomDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'tfi_rooms', roomCode);
+      try {
+        await updateDoc(roomDocRef, {
+          selectedWing: wingId,
+          launchId,
+          status,
+          updatedAt: serverTimestamp()
+        });
+      } catch {
+        notify('Could not start the wing for everyone. Please try again.', 'error');
+        return;
+      }
+    }
+
+    launchWing(wingId);
+  };
+
+  const launchWing = useCallback((wingId) => {
     sfx.playClap();
     setMobileMenuOpen(false);
     if (wingId === 'auction') {
@@ -1818,7 +1859,21 @@ export default function App() {
     setScramblePicked([]);
     setFixedPanel(null);
     setScreen('play');
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!roomLaunch || roomLaunch.id === handledLaunchIdRef.current) return;
+    handledLaunchIdRef.current = roomLaunch.id;
+    launchWing(roomLaunch.wingId);
+  }, [roomLaunch, launchWing]);
+
+  const isRoomHost =
+    !roomCode ||
+    !cloudAvailable ||
+    !db ||
+    !user ||
+    !hostUid ||
+    user.uid === hostUid;
 
   const evaluateWingAnswer = (isCorrect, pts = 40) => {
     setAnswered(true);
@@ -1908,20 +1963,24 @@ export default function App() {
             <div className="px-3 py-1.5 rounded-xl bg-black/60 border border-[#FF007F]/40 text-xs font-mono">
               🔥 <strong className="text-[#FF007F]">{streak}x</strong>
             </div>
-            <button
-              type="button"
-              onClick={() => setScreen('auction_setup')}
-              className="px-3 py-1.5 rounded-xl bg-[#FFE600] text-black font-black text-xs border-2 border-black hover:brightness-110 transition"
-            >
-              🔨 AUCTION
-            </button>
-            <button
-              type="button"
-              onClick={() => enterWing('dream_combo')}
-              className="px-3 py-1.5 rounded-xl bg-[#00F0FF] text-black font-black text-xs border-2 border-black hover:brightness-110 transition"
-            >
-              ✨ DREAM COMBO
-            </button>
+            {isRoomHost && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => enterWing('auction')}
+                  className="px-3 py-1.5 rounded-xl bg-[#FFE600] text-black font-black text-xs border-2 border-black hover:brightness-110 transition"
+                >
+                  🔨 AUCTION
+                </button>
+                <button
+                  type="button"
+                  onClick={() => enterWing('dream_combo')}
+                  className="px-3 py-1.5 rounded-xl bg-[#00F0FF] text-black font-black text-xs border-2 border-black hover:brightness-110 transition"
+                >
+                  ✨ DREAM COMBO
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => setMuted(sfx.toggleMute())}
@@ -1965,16 +2024,22 @@ export default function App() {
             >
               🏛️ STUDIO LOBBY
             </button>
-            {WINGS.map((w) => (
-              <button
-                key={w.id}
-                type="button"
-                onClick={() => enterWing(w.id)}
-                className="p-2.5 rounded-xl bg-white/10 text-xs font-black text-left"
-              >
-                {w.icon} {w.title}
-              </button>
-            ))}
+            {isRoomHost ? (
+              WINGS.map((w) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  onClick={() => enterWing(w.id)}
+                  className="p-2.5 rounded-xl bg-white/10 text-xs font-black text-left"
+                >
+                  {w.icon} {w.title}
+                </button>
+              ))
+            ) : (
+              <p className="col-span-2 p-2.5 text-xs font-bold text-zinc-300">
+                Waiting for the host to choose a wing...
+              </p>
+            )}
           </div>
         )}
       </header>
@@ -2196,42 +2261,50 @@ export default function App() {
               </div>
             </div>
 
-            {/* 7 Standalone Studio Wings Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-              {WINGS.map((w) => (
-                <div
-                  key={w.id}
-                  onClick={() => enterWing(w.id)}
-                  style={{ boxShadow: '6px 6px 0px #000' }}
-                  className={`group cursor-pointer rounded-3xl border-[3px] ${w.border} bg-[#150F26] hover:bg-[#1D1536] p-5 transition-all hover:-translate-y-1 flex flex-col justify-between relative overflow-hidden`}
-                >
-                  <div className={`absolute top-0 left-0 right-0 h-2 bg-gradient-to-r ${w.accent}`} />
-                  <div>
-                    <div className="flex items-start justify-between gap-2 mb-3">
-                      <div className="w-12 h-12 rounded-2xl bg-black/60 border-2 border-white/15 flex items-center justify-center text-2xl group-hover:scale-110 transition">
-                        {w.icon}
+            {isRoomHost ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {WINGS.map((w) => (
+                  <div
+                    key={w.id}
+                    onClick={() => enterWing(w.id)}
+                    style={{ boxShadow: '6px 6px 0px #000' }}
+                    className={`group cursor-pointer rounded-3xl border-[3px] ${w.border} bg-[#150F26] hover:bg-[#1D1536] p-5 transition-all hover:-translate-y-1 flex flex-col justify-between relative overflow-hidden`}
+                  >
+                    <div className={`absolute top-0 left-0 right-0 h-2 bg-gradient-to-r ${w.accent}`} />
+                    <div>
+                      <div className="flex items-start justify-between gap-2 mb-3">
+                        <div className="w-12 h-12 rounded-2xl bg-black/60 border-2 border-white/15 flex items-center justify-center text-2xl group-hover:scale-110 transition">
+                          {w.icon}
+                        </div>
+                        <span className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-black ${w.badgeColor}`}>
+                          {w.telugu}
+                        </span>
                       </div>
-                      <span className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-black ${w.badgeColor}`}>
-                        {w.telugu}
+                      <h3 className="text-2xl font-black text-white tracking-tight group-hover:text-[#FFE600] transition">
+                        {w.title}
+                      </h3>
+                      <div className="text-xs font-bold text-[#00F0FF] mt-0.5 mb-2">{w.tagline}</div>
+                      <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed mb-4">{w.desc}</p>
+                    </div>
+                    <div className="pt-3 border-t border-white/10 flex items-center justify-between">
+                      <span className="text-[11px] font-mono text-zinc-400">
+                        {roomPlayers.length} PLAYERS READY
+                      </span>
+                      <span className="px-3 py-1.5 rounded-xl bg-white/10 group-hover:bg-[#FFE600] group-hover:text-black text-xs font-black transition">
+                        ENTER WING →
                       </span>
                     </div>
-                    <h3 className="text-2xl font-black text-white tracking-tight group-hover:text-[#FFE600] transition">
-                      {w.title}
-                    </h3>
-                    <div className="text-xs font-bold text-[#00F0FF] mt-0.5 mb-2">{w.tagline}</div>
-                    <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed mb-4">{w.desc}</p>
                   </div>
-                  <div className="pt-3 border-t border-white/10 flex items-center justify-between">
-                    <span className="text-[11px] font-mono text-zinc-400">
-                      {roomPlayers.length} PLAYERS READY
-                    </span>
-                    <span className="px-3 py-1.5 rounded-xl bg-white/10 group-hover:bg-[#FFE600] group-hover:text-black text-xs font-black transition">
-                      ENTER WING →
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-3xl border-2 border-[#00F0FF]/50 bg-[#161029] p-8 text-center">
+                <h3 className="text-xl font-black text-[#00F0FF]">WAITING FOR THE HOST</h3>
+                <p className="mt-2 text-sm text-zinc-300">
+                  The host will choose a wing and everyone in the room will join automatically.
+                </p>
+              </div>
+            )}
           </div>
         )}
 
@@ -3358,20 +3431,24 @@ export default function App() {
             <button type="button" onClick={() => setScreen('lobby')} className="hover:text-white">
               Studio Lobby
             </button>
-            <button
-              type="button"
-              onClick={() => setScreen('auction_setup')}
-              className="hover:text-white"
-            >
-              Mega Auction
-            </button>
-            <button
-              type="button"
-              onClick={() => enterWing('dream_combo')}
-              className="hover:text-white"
-            >
-              Dream Combo
-            </button>
+            {isRoomHost && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => enterWing('auction')}
+                  className="hover:text-white"
+                >
+                  Mega Auction
+                </button>
+                <button
+                  type="button"
+                  onClick={() => enterWing('dream_combo')}
+                  className="hover:text-white"
+                >
+                  Dream Combo
+                </button>
+              </>
+            )}
             <button type="button" onClick={() => sfx.playWhistle()} className="hover:text-[#FFE600]">
               📣 Theatre Whistle
             </button>
